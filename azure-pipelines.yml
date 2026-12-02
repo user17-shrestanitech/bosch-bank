@@ -1,0 +1,96 @@
+# CI/CD for Bosch Training Bank (Node.js, no external dependencies)
+# Stage 1 (always): test + smoke-run the web app + publish artifact
+# Stage 2 (optional): deploy to Azure App Service -> tick "deploy" when you run the pipeline
+
+trigger:
+  branches:
+    include:
+      - main
+
+parameters:
+  - name: deploy
+    displayName: Deploy to Azure App Service?
+    type: boolean
+    default: false
+
+variables:
+  nodeVersion: '20.x'
+  azureSubscription: 'bosch-azure-sc'   # name of your Azure Resource Manager service connection
+  webAppName: 'bosch-training-bank-01'  # must be globally unique
+
+stages:
+  - stage: Build
+    displayName: Build & Test
+    jobs:
+      - job: BuildTest
+        pool:
+          vmImage: ubuntu-latest
+        steps:
+          - checkout: self
+
+          - task: NodeTool@0
+            inputs:
+              versionSpec: $(nodeVersion)
+            displayName: Use Node $(nodeVersion)
+
+          - script: node --version && npm --version
+            displayName: Show tool versions
+
+          - script: node --test --test-reporter=junit --test-reporter-destination=test-results.xml test/bank.test.js
+            displayName: Run unit tests
+
+          - task: PublishTestResults@2
+            condition: succeededOrFailed()
+            inputs:
+              testResultsFormat: JUnit
+              testResultsFiles: test-results.xml
+              testRunTitle: Bank unit tests
+            displayName: Publish test results
+
+          - script: |
+              SIMULATE=false PORT=3000 node server.js &
+              sleep 3
+              echo "--- /api/health ---"
+              curl -sf http://localhost:3000/api/health
+              echo; echo "--- /api/accounts ---"
+              curl -sf http://localhost:3000/api/accounts
+              echo; echo "--- home page title ---"
+              curl -sf http://localhost:3000/ | grep -o "<title>.*</title>"
+            displayName: Smoke test - run app and call the web page
+
+          - task: ArchiveFiles@2
+            inputs:
+              rootFolderOrFile: $(Build.SourcesDirectory)
+              includeRootFolder: false
+              archiveType: zip
+              archiveFile: $(Build.ArtifactStagingDirectory)/bosch-bank.zip
+            displayName: Zip app
+
+          - task: PublishPipelineArtifact@1
+            inputs:
+              targetPath: $(Build.ArtifactStagingDirectory)/bosch-bank.zip
+              artifact: webapp
+            displayName: Publish artifact
+
+  - ${{ if eq(parameters.deploy, true) }}:
+    - stage: Deploy
+      displayName: Deploy to Azure App Service
+      dependsOn: Build
+      jobs:
+        - deployment: DeployWeb
+          environment: bosch-bank-dev
+          pool:
+            vmImage: ubuntu-latest
+          strategy:
+            runOnce:
+              deploy:
+                steps:
+                  - task: AzureWebApp@1
+                    inputs:
+                      azureSubscription: $(azureSubscription)
+                      appType: webAppLinux
+                      appName: $(webAppName)
+                      package: $(Pipeline.Workspace)/webapp/bosch-bank.zip
+                      runtimeStack: 'NODE|20-lts'
+                      startUpCommand: 'npm start'
+                    displayName: Deploy web app
